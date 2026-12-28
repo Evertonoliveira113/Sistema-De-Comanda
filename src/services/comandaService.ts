@@ -253,25 +253,40 @@ export const comandaService = {
       throw new Error('Esta comanda não está aberta para solicitação.');
     }
 
-    await supabase
-      .from('pagamentos')
-      .delete()
-      .eq('comanda_id', comandaId);
-
-    const { error: payError } = await supabase
-      .from('pagamentos')
-      .insert(pagamentos.map(pagamento => ({ ...pagamento, comanda_id: comandaId })));
-    if (payError) throw payError;
-
+    const solicitacaoEm = new Date().toISOString();
     const { error: updateError } = await supabase
       .from('comandas')
       .update({
         status: 'pendente_aprovacao',
-        solicitacao_fechamento_em: new Date().toISOString(),
+        solicitacao_fechamento_em: solicitacaoEm,
         solicitado_por: solicitadoPor
       })
-      .eq('id', comandaId);
+      .eq('id', comandaId)
+      .eq('status', 'aberta');
     if (updateError) throw updateError;
+
+    const { error: deleteError } = await supabase
+      .from('pagamentos')
+      .delete()
+      .eq('comanda_id', comandaId);
+    if (deleteError) {
+      await supabase
+        .from('comandas')
+        .update({ status: 'aberta', solicitacao_fechamento_em: null, solicitado_por: null })
+        .eq('id', comandaId);
+      throw deleteError;
+    }
+
+    const { error: payError } = await supabase
+      .from('pagamentos')
+      .insert(pagamentos.map(pagamento => ({ ...pagamento, comanda_id: comandaId })));
+    if (payError) {
+      await supabase
+        .from('comandas')
+        .update({ status: 'aberta', solicitacao_fechamento_em: null, solicitado_por: null })
+        .eq('id', comandaId);
+      throw payError;
+    }
   },
 
   async approveCloseComanda(comandaId: string, aprovadoPor: string) {

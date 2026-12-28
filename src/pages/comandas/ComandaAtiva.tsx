@@ -39,6 +39,7 @@ export default function ComandaAtiva() {
   const [isAddingItem, setIsAddingItem] = useState(false);
   const [draftQuantities, setDraftQuantities] = useState<Record<string, number>>({});
   const [isConfirmingDraft, setIsConfirmingDraft] = useState(false);
+  const [isSubmittingClose, setIsSubmittingClose] = useState(false);
   const [removingProductKeys, setRemovingProductKeys] = useState<string[]>([]);
   const [showOptionsModal, setShowOptionsModal] = useState(false);
   const [optionsProduct, setOptionsProduct] = useState<Product | null>(null);
@@ -333,6 +334,7 @@ export default function ComandaAtiva() {
   };
 
   const handleConfirmPayment = async () => {
+    if (isSubmittingClose) return;
     if (!id || !user) {
       setErrorMessage('Usuário não identificado.');
       return;
@@ -360,6 +362,8 @@ export default function ComandaAtiva() {
     const confirmMessage = `Confirma o fechamento da comanda?\nTotal da conta: ${formatCurrency(billTotal)}\n${paymentSummary}\nTaxa de serviço: ${formatCurrency(serviceFeeAmount)}`;
     if (!window.confirm(confirmMessage)) return;
 
+    setIsSubmittingClose(true);
+    setErrorMessage(null);
     try {
       const pagamentos = paymentEntries.map(entry => ({
         valor: parseAmount(entry.valor),
@@ -371,12 +375,15 @@ export default function ComandaAtiva() {
       } else {
         await comandaService.requestCloseComanda(id, pagamentos, user.id);
         playNotificationSound();
+        setComanda((current: any) => ({ ...current, status: 'pendente_aprovacao' }));
       }
       setIsClosing(false);
       setPaymentEntries([]);
       navigate('/comandas');
     } catch (error: any) {
       setErrorMessage(error.message || 'Erro ao fechar comanda. Verifique se a tabela de pagamentos existe.');
+    } finally {
+      setIsSubmittingClose(false);
     }
   };
 
@@ -1056,8 +1063,8 @@ export default function ComandaAtiva() {
                   </div>
                 </div>
                 {errorMessage && <p className="text-sm font-medium text-red-600">{errorMessage}</p>}
-                <Button className="w-full" disabled={!canConfirmPayment} onClick={handleConfirmPayment}>
-                  Confirmar pagamento
+                <Button className="w-full" disabled={!canConfirmPayment || isSubmittingClose} onClick={handleConfirmPayment}>
+                  {isSubmittingClose ? 'Enviando solicitação...' : 'Confirmar pagamento'}
                 </Button>
               </div>
             </div>
