@@ -23,14 +23,26 @@ function cn(...inputs: any[]) {
   return twMerge(clsx(inputs));
 }
 
+const formatLocalDate = (date: Date) => {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+const parseLocalDate = (value: string, endOfDay = false) => {
+  const [year, month, day] = value.split('-').map(Number);
+  return endOfDay
+    ? new Date(year, month - 1, day, 23, 59, 59, 999)
+    : new Date(year, month - 1, day, 0, 0, 0, 0);
+};
+
 // Get first day of current month and today
 const getDefaultDates = () => {
   const today = new Date();
   const firstDay = new Date(today.getFullYear(), today.getMonth(), 1);
   
-  const formatDateISO = (date: Date) => {
-    return date.toISOString().split('T')[0];
-  };
+  const formatDateISO = (date: Date) => formatLocalDate(date);
   
   return {
     inicio: formatDateISO(firstDay),
@@ -44,6 +56,7 @@ export default function Relatorios() {
   const [dataFim, setDataFim] = useState(defaultDates.fim);
   const [data, setData] = useState<any>({
     totalVendido: 0,
+    taxaServico: 0,
     ticketMedio: 0,
     produtoMaisVendido: 'Nenhum',
     horarioPico: 'Calculando...',
@@ -58,17 +71,16 @@ export default function Relatorios() {
       setLoading(true);
       try {
         // Converter datas para timestamp (start of day e end of day)
-        const inicioDate = new Date(dataInicio);
-        const fimDate = new Date(dataFim);
-        fimDate.setHours(23, 59, 59, 999); // End of day
+        const inicioDate = parseLocalDate(dataInicio);
+        const fimDate = parseLocalDate(dataFim, true);
 
         // 1. Total Vendido e Ticket Médio
         const { data: comandas, error: comandasError } = await supabase
           .from('comandas')
-          .select('total, usuario_id, usuarios(nome)')
+          .select('id, total, taxa_servico, data_abertura, data_fechamento, usuario_id, usuarios(nome)')
           .eq('status', 'fechada')
-          .gte('data_fechamento', inicioDate.toISOString())
-          .lte('data_fechamento', fimDate.toISOString());
+          .gte('data_abertura', inicioDate.toISOString())
+          .lte('data_abertura', fimDate.toISOString());
 
         if (comandasError) throw comandasError;
 
@@ -84,11 +96,14 @@ export default function Relatorios() {
         const vendasPorGarcom = Object.entries(vendasGarcomMap).map(([name, value]) => ({ name, value }));
 
         // 3. Formas de Pagamento
-        const { data: pagamentos, error: pagamentosError } = await supabase
-          .from('pagamentos')
-          .select('valor, forma_pagamento')
-          .gte('data_pagamento', inicioDate.toISOString())
-          .lte('data_pagamento', fimDate.toISOString());
+        const comandaIds = comandas.map(comanda => comanda.id);
+        const { data: pagamentosData, error: pagamentosError } = comandaIds.length > 0
+          ? await supabase
+              .from('pagamentos')
+              .select('comanda_id, valor, forma_pagamento')
+              .in('comanda_id', comandaIds)
+          : { data: [], error: null };
+        const pagamentos = pagamentosData || [];
 
         if (pagamentosError) throw pagamentosError;
 
@@ -96,6 +111,30 @@ export default function Relatorios() {
         pagamentos.forEach(p => {
           pagamentosMap[p.forma_pagamento] = (pagamentosMap[p.forma_pagamento] || 0) + p.valor;
         });
+
+        const pagamentosPorComanda = new Map<string, Array<{ valor: number; forma_pagamento: string }>>();
+        pagamentos.forEach(pagamento => {
+          const lista = pagamentosPorComanda.get(pagamento.comanda_id) || [];
+          lista.push(pagamento);
+          pagamentosPorComanda.set(pagamento.comanda_id, lista);
+        });
+
+        const taxaServico = comandas.reduce((total, comanda) => {
+          const taxaRegistrada = Number((comanda as any).taxa_servico || 0);
+          if (taxaRegistrada > 0) return total + taxaRegistrada;
+
+          const pagamentosDaComanda = pagamentosPorComanda.get(comanda.id) || [];
+          const pagoTotal = pagamentosDaComanda.reduce((sum, pagamento) => sum + Number(pagamento.valor || 0), 0);
+          const excedente = Math.max(0, pagoTotal - Number(comanda.total || 0));
+          if (excedente <= 0) return total;
+
+          const possuiCartao = pagamentosDaComanda.some(pagamento =>
+            pagamento.forma_pagamento.toLowerCase().includes('cart')
+          );
+          return total + (possuiCartao
+            ? Math.round(excedente * 0.95 * 100) / 100
+            : Math.round(excedente * 100) / 100);
+        }, 0);
 
         const colors = ['#3b82f6', '#8b5cf6', '#10b981'];
         const formasPagamento = Object.entries(pagamentosMap).map(([name, value], index) => ({
@@ -105,11 +144,13 @@ export default function Relatorios() {
         }));
 
         // 4. Produto Mais Vendido
-        const { data: itens, error: itensError } = await supabase
-          .from('comanda_itens')
-          .select('quantidade, produtos(nome), created_at')
-          .gte('created_at', inicioDate.toISOString())
-          .lte('created_at', fimDate.toISOString());
+        const { data: itensData, error: itensError } = comandaIds.length > 0
+          ? await supabase
+              .from('comanda_itens')
+              .select('comanda_id, quantidade, produtos(nome), created_at')
+              .in('comanda_id', comandaIds)
+          : { data: [], error: null };
+        const itens = itensData || [];
 
         if (itensError) throw itensError;
 
@@ -124,7 +165,7 @@ export default function Relatorios() {
         // 5. Horário de Pico
         const horaMap: Record<number, number> = {};
         comandas.forEach(c => {
-          const hora = new Date(c.data_fechamento).getHours();
+          const hora = new Date(c.data_abertura).getHours();
           horaMap[hora] = (horaMap[hora] || 0) + (c.total || 0);
         });
         
@@ -142,6 +183,7 @@ export default function Relatorios() {
 
         setData({
           totalVendido,
+          taxaServico,
           ticketMedio,
           produtoMaisVendido,
           horarioPico: horarioPicoCalc,
@@ -213,7 +255,7 @@ export default function Relatorios() {
         </div>
 
         {/* KPI Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
           <div className="bg-gradient-to-br from-emerald-50 to-emerald-100 p-6 rounded-2xl border border-emerald-200">
             <div className="flex items-start justify-between mb-3">
               <DollarSign className="text-emerald-600" size={20} />
@@ -241,6 +283,15 @@ export default function Relatorios() {
             <h3 className="text-lg font-black text-orange-900 mt-2 line-clamp-2">{data.produtoMaisVendido}</h3>
           </div>
           
+          <div className="bg-gradient-to-br from-amber-50 to-amber-100 p-6 rounded-2xl border border-amber-200">
+            <div className="flex items-start justify-between mb-3">
+              <CreditCard className="text-amber-700" size={20} />
+              <span className="text-xs font-bold text-amber-700 bg-amber-200 px-2 py-1 rounded">Serviço</span>
+            </div>
+            <p className="text-zinc-600 text-xs font-bold uppercase tracking-widest">Taxa de Serviço</p>
+            <h3 className="text-2xl font-black text-amber-900 mt-2">{formatCurrency(data.taxaServico)}</h3>
+          </div>
+
           <div className="bg-gradient-to-br from-purple-50 to-purple-100 p-6 rounded-2xl border border-purple-200">
             <div className="flex items-start justify-between mb-3">
               <Users className="text-purple-600" size={20} />

@@ -34,16 +34,15 @@ export default function Historico() {
         query = query.eq('status', filters.status);
       }
       
-      // Filtro por data (usando data_fechamento para histórico)
+      // Filtro por data de abertura da comanda
       if (filters.data) {
-        // Criar intervalo do dia selecionado no timezone local
         const [year, month, day] = filters.data.split('-').map(Number);
         const startOfDay = new Date(year, month - 1, day, 0, 0, 0, 0);
         const endOfDay = new Date(year, month - 1, day, 23, 59, 59, 999);
-        
+
         query = query
-          .gte('data_fechamento', startOfDay.toISOString())
-          .lte('data_fechamento', endOfDay.toISOString());
+          .gte('data_abertura', startOfDay.toISOString())
+          .lte('data_abertura', endOfDay.toISOString());
       }
 
       const { data, error } = await query;
