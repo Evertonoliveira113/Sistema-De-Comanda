@@ -271,7 +271,7 @@ export default function Dashboard() {
       change: stats.descontosAplicados > 0 ? 'Atenção' : 'Sem desconto'
     },
     {
-      label: 'Taxa para garçons',
+      label: 'Taxa de serviço',
       value: formatCurrency(stats.taxaServicoPaga),
       icon: Users,
       color: 'text-amber-700',
