@@ -52,9 +52,13 @@ CREATE TABLE estoque (
 CREATE TABLE IF NOT EXISTS comandas (
   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
   numero_comanda INTEGER NOT NULL,
-  status TEXT DEFAULT 'aberta' CHECK (status IN ('aberta', 'fechada', 'cancelada')),
+  status TEXT DEFAULT 'aberta' CHECK (status IN ('aberta', 'pendente_aprovacao', 'fechada', 'cancelada')),
   total DECIMAL(10,2) DEFAULT 0,
   desconto DECIMAL(10,2) DEFAULT 0,
+  solicitacao_fechamento_em TIMESTAMPTZ,
+  solicitado_por UUID REFERENCES auth.users(id),
+  aprovado_por UUID REFERENCES auth.users(id),
+  aprovado_em TIMESTAMPTZ,
   data_abertura TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
   data_fechamento TIMESTAMP WITH TIME ZONE,
   usuario_id UUID REFERENCES auth.users(id),
@@ -63,7 +67,7 @@ CREATE TABLE IF NOT EXISTS comandas (
 
 -- Constraint: Apenas uma comanda aberta por número
 DROP INDEX IF EXISTS idx_unique_numero_aberta;
-CREATE UNIQUE INDEX idx_unique_numero_aberta ON comandas (numero_comanda) WHERE (status = 'aberta');
+CREATE UNIQUE INDEX idx_unique_numero_aberta ON comandas (numero_comanda) WHERE (status IN ('aberta', 'pendente_aprovacao'));
 
 -- 6. Tabela de Itens da Comanda
 CREATE TABLE IF NOT EXISTS comanda_itens (

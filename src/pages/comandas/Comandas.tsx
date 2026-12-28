@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Layout } from '../../components/Layout';
 import { useComandas } from '../../hooks/useComandas';
 import { Button } from '../../components/ui/Button';
@@ -7,17 +7,28 @@ import { Plus, Search, User, Hash, MapPin } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { comandaService } from '../../services/comandaService';
 import { useAuth } from '../../hooks/useAuth';
+import { playNotificationSound } from '../../utils/playNotificationSound';
 
 export default function Comandas() {
   const { comandas, loading, refresh } = useComandas();
-  const { user } = useAuth();
+  const { user, profile } = useAuth();
   const [searchTerm, setSearchTerm] = useState('');
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [newComanda, setNewComanda] = useState({ numero: '', tipo: 'local' as 'local' | 'retirada' });
 
-  const filteredComandas = comandas.filter(c => 
-    c.numero_comanda.toString().includes(searchTerm)
+  const previousPendingCount = useRef<number | null>(null);
+  const pendingComandas = comandas.filter(c => c.status === 'pendente_aprovacao');
+  const filteredComandas = comandas.filter(c =>
+    c.status === 'aberta' && c.numero_comanda.toString().includes(searchTerm)
   );
+
+  useEffect(() => {
+    if (profile?.role !== 'admin') return;
+    if (previousPendingCount.current !== null && pendingComandas.length > previousPendingCount.current) {
+      playNotificationSound();
+    }
+    previousPendingCount.current = pendingComandas.length;
+  }, [pendingComandas.length, profile?.role]);
 
   const handleOpenComanda = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,6 +90,56 @@ export default function Comandas() {
             className="w-full bg-white border border-zinc-200 h-14 pl-12 pr-4 rounded-2xl focus:ring-2 focus:ring-orange-500 outline-none transition-all shadow-sm"
           />
         </div>
+
+        {profile?.role === 'admin' && pendingComandas.length > 0 && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-black text-zinc-900">Aguardando aprovação</h2>
+              <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-black text-amber-800">
+                {pendingComandas.length}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+              {pendingComandas.map(comanda => (
+                <div key={comanda.id} className="rounded-[24px] border-2 border-amber-300 bg-amber-50 p-5">
+                  <div className="space-y-2">
+                    <p className="text-xs font-bold uppercase tracking-widest text-amber-700">Solicitação de fechamento</p>
+                    <p className="text-2xl font-black text-zinc-900">Comanda #{comanda.numero_comanda}</p>
+                    <p className="text-sm text-zinc-700"><strong>Garçom:</strong> {comanda.usuario?.nome || 'Não informado'}</p>
+                    <p className="text-sm text-zinc-700"><strong>Total:</strong> {formatCurrency(comanda.total)}</p>
+                    <p className="text-sm text-zinc-700">
+                      <strong>Total pago:</strong>{' '}
+                      {formatCurrency((comanda.pagamentos || []).reduce((sum: number, pagamento: any) => sum + Number(pagamento.valor || 0), 0))}
+                    </p>
+                    <div className="pt-2 border-t border-amber-200">
+                      <p className="text-xs font-bold uppercase tracking-widest text-amber-700 mb-1">Forma de pagamento</p>
+                      {(comanda.pagamentos || []).length > 0 ? (
+                        (comanda.pagamentos || []).map((pagamento: any, index: number) => (
+                          <p key={`${pagamento.forma_pagamento}-${index}`} className="text-sm font-semibold text-zinc-800">
+                            {pagamento.forma_pagamento}: {formatCurrency(Number(pagamento.valor || 0))}
+                          </p>
+                        ))
+                      ) : (
+                        <p className="text-sm text-zinc-500">Não informado</p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="mt-4 grid grid-cols-2 gap-2">
+                    <Button onClick={async () => {
+                      if (!user) return;
+                      await comandaService.approveCloseComanda(comanda.id, user.id);
+                      refresh();
+                    }}>Aprovar</Button>
+                    <Button variant="outline" onClick={async () => {
+                      await comandaService.rejectCloseComanda(comanda.id);
+                      refresh();
+                    }}>Devolver</Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Comandas Grid */}
         {loading ? (

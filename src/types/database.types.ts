@@ -35,7 +35,7 @@ export type Inventory = {
   ultima_atualizacao: string;
 };
 
-export type ComandaStatus = 'aberta' | 'fechada' | 'cancelada';
+export type ComandaStatus = 'aberta' | 'pendente_aprovacao' | 'fechada' | 'cancelada';
 
 export type Comanda = {
   id: string;
@@ -46,8 +46,13 @@ export type Comanda = {
   data_abertura: string;
   data_fechamento?: string;
   usuario_id: string;
+  solicitacao_fechamento_em?: string;
+  solicitado_por?: string;
+  aprovado_por?: string;
+  aprovado_em?: string;
   created_at: string;
   usuario?: UserProfile;
+  pagamentos?: Array<{ forma_pagamento: PaymentMethod; valor: number }>;
 };
 
 export type ComandaItem = {

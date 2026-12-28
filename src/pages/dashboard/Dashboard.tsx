@@ -40,6 +40,7 @@ export default function Dashboard() {
     ticketMedio: 0,
     comandasFechadasHoje: 0,
     descontosAplicados: 0,
+    taxaServicoPaga: 0,
     formasPagamento: [] as any[],
     topProdutos: [] as any[],
     topCategoria: '',
@@ -61,23 +62,49 @@ export default function Dashboard() {
         const hojeISO = hoje.toISOString();
 
         // 1. Comandas fechadas hoje
-        const { data: fechadas, error: fechadasError } = await supabase
+        const { data: fechadasData, error: fechadasError } = await supabase
           .from('comandas')
-          .select('total, desconto, usuario_id, usuarios(nome), data_fechamento')
+          .select('id, total, desconto, taxa_servico, usuario_id, usuarios(nome), data_fechamento')
           .eq('status', 'fechada')
           .gte('data_fechamento', hojeISO);
 
         if (fechadasError) throw fechadasError;
+        const fechadas = (fechadasData || []) as Array<any>;
 
         const totalVendido = fechadas?.reduce((acc, c) => acc + Number(c.total), 0) || 0;
         const totalDescontos = fechadas?.reduce((acc, c) => acc + Number(c.desconto || 0), 0) || 0;
         const ticketMedio = fechadas?.length > 0 ? totalVendido / fechadas.length : 0;
 
         // 2. Formas de pagamento
-        const { data: pagamentos } = await supabase
+        const { data: pagamentosData } = await supabase
           .from('pagamentos')
-          .select('valor, forma_pagamento')
+          .select('comanda_id, valor, forma_pagamento')
           .gte('data_pagamento', hojeISO);
+        const pagamentos = (pagamentosData || []) as Array<{ comanda_id: string; valor: number; forma_pagamento: string }>;
+
+        const pagamentosPorComanda = new Map<string, Array<{ valor: number; forma_pagamento: string }>>();
+        pagamentos?.forEach(p => {
+          const lista = pagamentosPorComanda.get(p.comanda_id) || [];
+          lista.push(p);
+          pagamentosPorComanda.set(p.comanda_id, lista);
+        });
+
+        const taxaServicoPaga = (fechadas || []).reduce((total, comanda) => {
+          const taxaRegistrada = Number(comanda.taxa_servico || 0);
+          if (taxaRegistrada > 0) return total + taxaRegistrada;
+
+          const pagamentosDaComanda = pagamentosPorComanda.get(comanda.id) || [];
+          const pagoTotal = pagamentosDaComanda.reduce((sum, pagamento) => sum + Number(pagamento.valor || 0), 0);
+          const excedente = Math.max(0, pagoTotal - Number(comanda.total || 0));
+          if (excedente <= 0) return total;
+
+          const possuiCartao = pagamentosDaComanda.some(pagamento =>
+            pagamento.forma_pagamento.toLowerCase().includes('cart')
+          );
+          return total + (possuiCartao
+            ? Math.round(excedente * 0.95 * 100) / 100
+            : Math.round(excedente * 100) / 100);
+        }, 0);
 
         const pagtoMap: Record<string, number> = {};
         pagamentos?.forEach(p => {
@@ -90,10 +117,11 @@ export default function Dashboard() {
         }));
 
         // 3. Top 5 produtos
-        const { data: itens } = await supabase
+        const { data: itensData } = await supabase
           .from('comanda_itens')
           .select('quantidade, subtotal, produtos(nome)')
           .gte('created_at', hojeISO);
+        const itens = (itensData || []) as Array<any>;
 
         const prodMap: Record<string, {qtd: number, valor: number}> = {};
         itens?.forEach(i => {
@@ -134,17 +162,19 @@ export default function Dashboard() {
           .sort((a, b) => parseInt(a.time) - parseInt(b.time));
 
         // 6. Comandas abertas e fechadas
-        const { data: todasComandasHoje } = await supabase
+        const { data: todasComandasHojeData } = await supabase
           .from('comandas')
           .select('id, status')
           .gte('created_at', hojeISO);
+        const todasComandasHoje = (todasComandasHojeData || []) as Array<{ id: string; status: string }>;
         const comandasAbertasAgora = todasComandasHoje?.filter(c => c.status === 'aberta').length || 0;
         const comandasFechadasAgora = todasComandasHoje?.filter(c => c.status === 'fechada').length || 0;
 
         // 7. Estoque baixo
-        const { data: allStock } = await supabase
+        const { data: allStockData } = await supabase
           .from('estoque')
           .select('quantidade_atual, quantidade_minima, produtos(nome)');
+        const allStock = (allStockData || []) as Array<{ quantidade_atual: number; quantidade_minima: number; produtos: any }>;
         const lowStock = allStock?.filter(item => item.quantidade_atual <= item.quantidade_minima).slice(0, 5) || [];
 
         // 6. Encontrar horário de pico
@@ -162,6 +192,7 @@ export default function Dashboard() {
           ticketMedio,
           comandasFechadasHoje: fechadas?.length || 0,
           descontosAplicados: totalDescontos,
+          taxaServicoPaga,
           formasPagamento,
           topProdutos,
           topCategoria: 'Pratos Quentes',
@@ -237,7 +268,15 @@ export default function Dashboard() {
       icon: Percent,
       color: 'text-red-600',
       bg: 'bg-red-50',
-      change: stats.descontosAplicados > 0 ? '⚠ Atenção' : 'Sem desconto'
+      change: stats.descontosAplicados > 0 ? 'Atenção' : 'Sem desconto'
+    },
+    {
+      label: 'Taxa para garçons',
+      value: formatCurrency(stats.taxaServicoPaga),
+      icon: Users,
+      color: 'text-amber-700',
+      bg: 'bg-amber-50',
+      change: 'Pix/Dinheiro 10% · Cartão -5%'
     }
   ];
 
@@ -312,7 +351,7 @@ export default function Dashboard() {
         </div>
 
         {/* KPI Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
           {kpiCards.map((card, i) => (
             <div key={i} className="bg-white p-5 rounded-2xl border border-zinc-100 shadow-sm hover:shadow-lg transition-all">
               <div className="flex items-start justify-between">
@@ -345,7 +384,7 @@ export default function Dashboard() {
                       <XAxis dataKey="name" tick={{ fontSize: 11 }} angle={-15} textAnchor="end" height={80} />
                       <YAxis tick={{ fontSize: 12 }} />
                       <Tooltip 
-                        formatter={(value) => value.toLocaleString('pt-BR')}
+                        formatter={(value) => value?.toLocaleString('pt-BR') || '0'}
                         labelFormatter={() => 'Quantidade'}
                       />
                       <Bar dataKey="quantidade" fill="#f97316" radius={[8, 8, 0, 0]} />

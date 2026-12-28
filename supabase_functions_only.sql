@@ -95,3 +95,51 @@ BEGIN
   DELETE FROM public.usuarios WHERE id = user_id;
 END;
 $$;
+
+-- ============================================
+-- Função e trigger: calcular e salvar `taxa_servico` ao fechar comanda
+-- O excedente efetivamente pago acima do `total` da comanda é destinado à taxa de serviço.
+-- Se houver pagamento via cartão, aplica-se o desconto de 5% sobre a taxa calculada.
+-- Observação: a detecção de cartão usa comparação textual para manter compatibilidade.
+
+CREATE OR REPLACE FUNCTION public.calcula_taxa_servico_on_close()
+RETURNS TRIGGER AS $$
+DECLARE
+  paid_sum numeric := 0;
+  extra numeric := 0;
+  taxa numeric := 0;
+  has_card boolean := false;
+BEGIN
+  -- Só processa quando a comanda for fechada
+  IF TG_OP = 'UPDATE' AND NEW.status = 'fechada' AND OLD.status IS DISTINCT FROM 'fechada' THEN
+    SELECT COALESCE(SUM(valor), 0) INTO paid_sum FROM pagamentos WHERE comanda_id = NEW.id;
+    extra := GREATEST(0, paid_sum - COALESCE(NEW.total, 0));
+    taxa := extra;
+
+    -- Detecta pagamentos por cartão (Cartão de Débito/Crédito). Busca por texto 'cart' para compatibilidade.
+    SELECT EXISTS(
+      SELECT 1 FROM pagamentos WHERE comanda_id = NEW.id AND LOWER(forma_pagamento) LIKE '%cart%'
+    ) INTO has_card;
+
+    IF has_card THEN
+      taxa := ROUND(taxa * 0.95, 2); -- aplica redução de 5%
+    ELSE
+      taxa := ROUND(taxa, 2);
+    END IF;
+
+    -- Atualiza a comanda com o valor calculado
+    UPDATE public.comandas SET taxa_servico = taxa WHERE id = NEW.id;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+DROP TRIGGER IF EXISTS trg_calcula_taxa_servico ON public.comandas;
+
+CREATE TRIGGER trg_calcula_taxa_servico
+AFTER UPDATE ON public.comandas
+FOR EACH ROW
+WHEN (NEW.status = 'fechada' AND OLD.status IS DISTINCT FROM 'fechada')
+EXECUTE FUNCTION public.calcula_taxa_servico_on_close();
+
+

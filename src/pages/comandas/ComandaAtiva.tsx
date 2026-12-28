@@ -13,23 +13,33 @@ import {
   Trash2, 
   ChevronLeft, 
   CreditCard, 
-  Banknote, 
-  QrCode,
   Search,
   ShoppingCart,
   Printer
   , X
 } from 'lucide-react';
 import { useAuth } from '../../hooks/useAuth';
+import { playNotificationSound } from '../../utils/playNotificationSound';
+
+type PaymentEntry = { forma_pagamento: PaymentMethod; valor: string };
+type PaymentTarget = 'total' | 'service' | 'custom';
+
+const parseAmount = (value: string) => {
+  const amount = Number(value.replace(',', '.'));
+  return Number.isFinite(amount) ? amount : 0;
+};
 
 export default function ComandaAtiva() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { profile } = useAuth();
+  const { user, profile } = useAuth();
   const [comanda, setComanda] = useState<any>(null);
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
   const [isAddingItem, setIsAddingItem] = useState(false);
+  const [draftQuantities, setDraftQuantities] = useState<Record<string, number>>({});
+  const [isConfirmingDraft, setIsConfirmingDraft] = useState(false);
+  const [removingProductKeys, setRemovingProductKeys] = useState<string[]>([]);
   const [showOptionsModal, setShowOptionsModal] = useState(false);
   const [optionsProduct, setOptionsProduct] = useState<Product | null>(null);
   const [availableAcompanhamentos, setAvailableAcompanhamentos] = useState<string[]>([]);
@@ -41,8 +51,9 @@ export default function ComandaAtiva() {
   const [searchTerm, setSearchTerm] = useState('');
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
-  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<PaymentMethod | null>(null);
-  const [amountReceived, setAmountReceived] = useState('');
+  const [paymentEntries, setPaymentEntries] = useState<PaymentEntry[]>([]);
+  const [paymentTarget, setPaymentTarget] = useState<PaymentTarget>('total');
+  const [customPaymentTarget, setCustomPaymentTarget] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const fetchData = async () => {
@@ -140,55 +151,84 @@ export default function ComandaAtiva() {
     }
   };
 
+  const addDraftItem = (product: Product) => {
+    setDraftQuantities(current => ({
+      ...current,
+      [product.id]: (current[product.id] || 0) + 1
+    }));
+  };
+
+  const removeDraftItem = (productId: string) => {
+    setDraftQuantities(current => {
+      const nextQuantity = Math.max(0, (current[productId] || 0) - 1);
+      const next = { ...current };
+      if (nextQuantity === 0) delete next[productId];
+      else next[productId] = nextQuantity;
+      return next;
+    });
+  };
+
   const handleAddItem = async (product: Product) => {
-    if (!id) return;
     try {
       const categoriaId = product.categoria?.id;
       if (!categoriaId) {
-        // Sem categoria, adiciona direto
-        await comandaService.addItem(id, product.id, 1, product.preco);
-        setIsAddingItem(false);
-        setSearchTerm('');
-        fetchData();
+        addDraftItem(product);
         return;
       }
 
-      // Buscar acompanhamentos ativos para a categoria
       const acompanhamentos = await acompanhamentoService.getByCategoriaAtivos(categoriaId);
       if (!acompanhamentos || acompanhamentos.length === 0) {
-        // Nenhum acompanhamento: adiciona direto
-        await comandaService.addItem(id, product.id, 1, product.preco);
-        setIsAddingItem(false);
-        setSearchTerm('');
-        fetchData();
+        addDraftItem(product);
         return;
       }
 
-      // Há acompanhamentos: abrir modal de opções com todos selecionados por padrão
       setOptionsProduct(product);
       setAvailableAcompanhamentos(acompanhamentos);
       setSelectedAcompanhamentos(acompanhamentos);
       setPrecisaPratoOption(true);
       setShowOptionsModal(true);
     } catch (error: any) {
-      setErrorMessage(error.message || 'Erro ao adicionar item');
+      setErrorMessage(error.message || 'Erro ao preparar item');
     }
   };
 
-  const handleConfirmOptions = async () => {
-    if (!id || !optionsProduct) return;
+  const handleConfirmOptions = () => {
+    if (!optionsProduct) return;
+    setDraftQuantities(current => ({
+      ...current,
+      [optionsProduct.id]: (current[optionsProduct.id] || 0) + 1
+    }));
+    setShowOptionsModal(false);
+    setOptionsProduct(null);
+  };
+
+  const handleConfirmDraft = async () => {
+    if (!id || isConfirmingDraft) return;
+    const entries = Object.entries(draftQuantities).filter(([, quantity]) => quantity > 0);
+    if (entries.length === 0) return;
+
+    setIsConfirmingDraft(true);
+    setErrorMessage(null);
     try {
-      await comandaService.addItem(id, optionsProduct.id, 1, optionsProduct.preco, {
-        precisa_prato: !!precisaPratoOption,
-        acompanhamentos: selectedAcompanhamentos
-      });
-      setShowOptionsModal(false);
-      setOptionsProduct(null);
+      await comandaService.addItems(
+        id,
+        entries.map(([productId, quantity]) => {
+          const product = products.find(item => item.id === productId);
+          return {
+            produtoId: productId,
+            quantidade: quantity,
+            precoUnitario: product?.preco || 0
+          };
+        })
+      );
+      setDraftQuantities({});
       setIsAddingItem(false);
       setSearchTerm('');
-      fetchData();
+      await fetchData();
     } catch (error: any) {
-      setErrorMessage(error.message || 'Erro ao adicionar item com opções');
+      setErrorMessage(error.message || 'Erro ao adicionar produtos');
+    } finally {
+      setIsConfirmingDraft(false);
     }
   };
 
@@ -212,11 +252,21 @@ export default function ComandaAtiva() {
   };
 
   const handleRemoveOneFromProduct = async (productKey: string) => {
-    if (!id) return;
+    if (!id || removingProductKeys.includes(productKey)) return;
     const row = comanda.comanda_itens.find((item: any) => (item.produto?.id || item.produto_id) === productKey && item.quantidade > 0);
     if (!row) return;
 
     const novaQtd = row.quantidade - 1;
+    setRemovingProductKeys(current => [...current, productKey]);
+    setComanda((current: any) => ({
+      ...current,
+      comanda_itens: novaQtd <= 0
+        ? current.comanda_itens.filter((item: any) => item.id !== row.id)
+        : current.comanda_itens.map((item: any) => item.id === row.id
+          ? { ...item, quantidade: novaQtd, subtotal: novaQtd * Number(row.preco_unitario) }
+          : item)
+    }));
+
     try {
       if (novaQtd <= 0) {
         await comandaService.removeItem(row.id, id);
@@ -225,60 +275,109 @@ export default function ComandaAtiva() {
       }
     } catch (error: any) {
       setErrorMessage(error.message || 'Erro ao atualizar quantidade');
+      await fetchData();
+    } finally {
+      setRemovingProductKeys(current => current.filter(key => key !== productKey));
     }
-    fetchData();
   };
 
-  const amountPaid = Number(amountReceived.replace(',', '.')) || 0;
-  const changeAmount = amountPaid > comanda?.total ? amountPaid - comanda.total : 0;
-  const totalWith10Percent = (comanda?.total || 0) * 1.1;
-  const paymentStatus = amountPaid >= totalWith10Percent
-    ? 'Pago com 10% ou mais'
-    : amountPaid > (comanda?.total || 0)
-      ? 'Pago com valor a mais'
-      : amountPaid === (comanda?.total || 0)
-        ? 'Pago exato'
-        : 'Valor inferior ao total';
-  const canConfirmPayment = selectedPaymentMethod !== null && amountPaid >= (comanda?.total || 0);
+  const billTotal = Number(comanda?.total) || 0;
+  const totalWith10Percent = Math.round(billTotal * 1.1 * 100) / 100;
+  const amountPaid = paymentEntries.reduce((sum, entry) => sum + parseAmount(entry.valor), 0);
+  const chargeAmount = paymentTarget === 'service'
+    ? totalWith10Percent
+    : paymentTarget === 'custom'
+      ? parseAmount(customPaymentTarget)
+      : billTotal;
+  const requiredPayment = Math.max(billTotal, chargeAmount);
+  const remainingAmount = Math.max(0, requiredPayment - amountPaid);
+  const hasCardPayment = paymentEntries.some(entry => entry.forma_pagamento === 'Cartão' && parseAmount(entry.valor) > 0);
+  const serviceFeeAmount = Math.round(Math.max(0, amountPaid - billTotal) * (hasCardPayment ? 0.95 : 1) * 100) / 100;
+  const canConfirmPayment = paymentEntries.length > 0
+    && paymentEntries.every(entry => parseAmount(entry.valor) > 0)
+    && amountPaid >= requiredPayment
+    && (paymentTarget !== 'custom' || chargeAmount >= billTotal);
 
-  const handleCloseComanda = async (metodo: PaymentMethod) => {
-    if (!id || !comanda) return;
-    if (profile?.role !== 'admin') {
-      setErrorMessage('Apenas administradores podem fechar comandas.');
-      return;
-    }
+  const startClosing = () => {
+    setPaymentEntries([{ forma_pagamento: 'Dinheiro', valor: billTotal.toFixed(2) }]);
+    setPaymentTarget('total');
+    setCustomPaymentTarget(billTotal.toFixed(2));
+    setErrorMessage(null);
+    setIsClosing(true);
+  };
 
-    const confirmMessage = `Confirma o fechamento da comanda?\nTotal: ${formatCurrency(comanda.total)}\nForma: ${metodo}`;
-    if (!window.confirm(confirmMessage)) return;
+  const updatePaymentTarget = (target: PaymentTarget) => {
+    setPaymentTarget(target);
+    const targetValue = target === 'service'
+      ? totalWith10Percent
+      : target === 'custom'
+        ? parseAmount(customPaymentTarget)
+        : billTotal;
+    setPaymentEntries(current => current.map((entry, index) => index === 0
+      ? {
+          ...entry,
+          valor: Math.max(0, targetValue - current.slice(1).reduce((sum, payment) => sum + parseAmount(payment.valor), 0)).toFixed(2)
+        }
+      : entry));
+  };
 
-    try {
-      await comandaService.closeComanda(id, {
-        valor: comanda.total,
-        forma_pagamento: metodo
-      });
-      setSelectedPaymentMethod(null);
-      setAmountReceived('');
-      navigate('/comandas');
-    } catch (error) {
-      setErrorMessage('Erro ao fechar comanda. Verifique se a tabela de pagamentos existe.');
-    }
+  const updateCustomPaymentTarget = (value: string) => {
+    setCustomPaymentTarget(value);
+    const targetValue = parseAmount(value);
+    setPaymentEntries(current => current.map((entry, index) => index === 0
+      ? {
+          ...entry,
+          valor: Math.max(0, targetValue - current.slice(1).reduce((sum, payment) => sum + parseAmount(payment.valor), 0)).toFixed(2)
+        }
+      : entry));
   };
 
   const handleConfirmPayment = async () => {
-    if (!selectedPaymentMethod) {
-      setErrorMessage('Selecione uma forma de pagamento.');
+    if (!id || !user) {
+      setErrorMessage('Usuário não identificado.');
       return;
     }
-
+    if (comanda.status === 'pendente_aprovacao') {
+      setErrorMessage('Esta comanda já aguarda aprovação do administrador.');
+      return;
+    }
+    if (paymentTarget === 'custom' && chargeAmount < billTotal) {
+      setErrorMessage('O valor escolhido não pode ser menor que o total da conta.');
+      return;
+    }
+    if (amountPaid < billTotal) {
+      setErrorMessage('A soma dos pagamentos não pode ser menor que o total da conta.');
+      return;
+    }
     if (!canConfirmPayment) {
-      setErrorMessage('Informe um valor pago igual ou superior ao total.');
+      setErrorMessage(`Ainda faltam ${formatCurrency(remainingAmount)} para completar o pagamento.`);
       return;
     }
 
-    const confirmMessage = `Confirma o fechamento da comanda?\nTotal: ${formatCurrency(comanda?.total || 0)}\nValor pago: ${formatCurrency(amountPaid)}\nTroco: ${formatCurrency(changeAmount)}\nForma: ${selectedPaymentMethod}\n${paymentStatus}`;
+    const paymentSummary = paymentEntries
+      .map(entry => `${entry.forma_pagamento}: ${formatCurrency(parseAmount(entry.valor))}`)
+      .join('\n');
+    const confirmMessage = `Confirma o fechamento da comanda?\nTotal da conta: ${formatCurrency(billTotal)}\n${paymentSummary}\nTaxa de serviço: ${formatCurrency(serviceFeeAmount)}`;
     if (!window.confirm(confirmMessage)) return;
 
-    await handleCloseComanda(selectedPaymentMethod);
+    try {
+      const pagamentos = paymentEntries.map(entry => ({
+        valor: parseAmount(entry.valor),
+        forma_pagamento: entry.forma_pagamento
+      }));
+
+      if (profile?.role === 'admin') {
+        await comandaService.closeComanda(id, pagamentos);
+      } else {
+        await comandaService.requestCloseComanda(id, pagamentos, user.id);
+        playNotificationSound();
+      }
+      setIsClosing(false);
+      setPaymentEntries([]);
+      navigate('/comandas');
+    } catch (error: any) {
+      setErrorMessage(error.message || 'Erro ao fechar comanda. Verifique se a tabela de pagamentos existe.');
+    }
   };
 
   const handleApplyDiscount = async () => {
@@ -288,7 +387,13 @@ export default function ComandaAtiva() {
       return;
     }
     try {
-      await comandaService.updateDiscount(id, Number(discountValue) || 0);
+      const discount = parseAmount(discountValue);
+      const itemsSubtotal = (comanda?.comanda_itens || []).reduce((sum: number, item: any) => sum + Number(item.subtotal || 0), 0);
+      if (discount < 0 || discount > itemsSubtotal) {
+        setErrorMessage(`O desconto deve estar entre R$ 0,00 e ${formatCurrency(itemsSubtotal)}.`);
+        return;
+      }
+      await comandaService.updateDiscount(id, discount);
       setIsApplyingDiscount(false);
       fetchData();
     } catch (error) {
@@ -558,7 +663,8 @@ export default function ComandaAtiva() {
                         {profile?.role === 'admin' && (
                           <button
                             onClick={() => handleRemoveOneFromProduct(item.key)}
-                            className="w-8 h-8 flex items-center justify-center rounded-full bg-zinc-100 text-zinc-600 hover:bg-orange-100 hover:text-orange-600 transition"
+                            disabled={removingProductKeys.includes(item.key)}
+                            className="w-8 h-8 flex items-center justify-center rounded-full bg-zinc-100 text-zinc-600 hover:bg-orange-100 hover:text-orange-600 transition disabled:opacity-40"
                             aria-label="Remover quantidade"
                           >
                             <Minus size={14} />
@@ -606,17 +712,35 @@ export default function ComandaAtiva() {
             {profile?.role === 'admin' && (
               <Button variant="outline" className="w-full h-14 text-base" onClick={() => {
                 setDiscountValue(comanda.desconto?.toString() || '');
+                setErrorMessage(null);
                 setIsApplyingDiscount(true);
               }}>
                 <Minus size={20} className="mr-2" />
                 Desconto
               </Button>
             )}
-            {profile?.role === 'admin' && (
-              <Button variant="secondary" className="w-full h-14 text-base" onClick={() => setIsClosing(true)}>
+            {comanda.status !== 'pendente_aprovacao' ? (
+              <Button variant="secondary" className="w-full h-14 text-base" onClick={startClosing}>
                 <CreditCard size={20} className="mr-2" />
-                Fechar
+                {profile?.role === 'admin' ? 'Fechar' : 'Solicitar fechamento'}
               </Button>
+            ) : profile?.role === 'admin' ? (
+              <div className="grid grid-cols-2 gap-2">
+                <Button className="w-full h-14" onClick={async () => {
+                  if (!id || !user) return;
+                  await comandaService.approveCloseComanda(id, user.id);
+                  navigate('/comandas');
+                }}>Aprovar</Button>
+                <Button variant="outline" className="w-full h-14" onClick={async () => {
+                  if (!id) return;
+                  await comandaService.rejectCloseComanda(id);
+                  fetchData();
+                }}>Devolver</Button>
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-center text-sm font-bold text-amber-800">
+                Aguardando aprovação do administrador
+              </div>
             )}
             {profile?.role === 'admin' && (
               <Button variant="ghost" className="w-full text-red-500 text-base" onClick={() => setShowCancelConfirm(true)}>
@@ -636,16 +760,21 @@ export default function ComandaAtiva() {
             {profile?.role === 'admin' && (
               <Button variant="outline" size="sm" onClick={() => {
                 setDiscountValue(comanda.desconto?.toString() || '');
+                setErrorMessage(null);
                 setIsApplyingDiscount(true);
               }}>
                 <Minus size={16} className="mr-1" />
                 Desc.
               </Button>
             )}
-            {profile?.role === 'admin' && (
-              <Button size="sm" onClick={() => setIsClosing(true)}>
+            {comanda.status !== 'pendente_aprovacao' ? (
+              <Button size="sm" onClick={startClosing}>
                 <CreditCard size={16} className="mr-1" />
-                Fechar
+                {profile?.role === 'admin' ? 'Fechar' : 'Solicitar'}
+              </Button>
+            ) : (
+              <Button size="sm" variant="outline" disabled>
+                Aguardando aprovação
               </Button>
             )}
           </div>
@@ -693,6 +822,7 @@ export default function ComandaAtiva() {
                   onClick={() => {
                     setIsAddingItem(false);
                     setSearchTerm('');
+                    setDraftQuantities({});
                   }} 
                   className="p-2 hover:bg-zinc-100 rounded-full"
                 >
@@ -726,25 +856,68 @@ export default function ComandaAtiva() {
                         {category}
                       </h3>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 md:gap-3">
-                        {items.map(product => (
-                          <button
-                            key={product.id}
-                            onClick={() => handleAddItem(product)}
-                            className="flex items-center justify-between p-3 md:p-4 bg-zinc-50 rounded-2xl border border-zinc-100 hover:border-orange-500 hover:bg-orange-50 active:scale-95 transition-all text-left"
-                          >
-                            <div className="flex-1 min-w-0">
-                              <h4 className="font-bold text-zinc-900 text-sm md:text-base line-clamp-2">{product.nome}</h4>
-                              <p className="text-sm md:text-base text-orange-600 font-bold">{formatCurrency(product.preco)}</p>
+                        {items.map(product => {
+                          const draftQuantity = draftQuantities[product.id] || 0;
+                          return (
+                            <div
+                              key={product.id}
+                              className={`flex items-center gap-3 p-3 md:p-4 rounded-2xl border transition-all ${draftQuantity > 0 ? 'border-orange-500 bg-orange-50' : 'border-zinc-100 bg-zinc-50'}`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => handleAddItem(product)}
+                                className="flex-1 min-w-0 text-left"
+                              >
+                                <h4 className="font-bold text-zinc-900 text-sm md:text-base line-clamp-2">{product.nome}</h4>
+                                <p className="text-sm md:text-base text-orange-600 font-bold">{formatCurrency(product.preco)}</p>
+                              </button>
+                              <div className="grid grid-cols-[36px_40px_36px] items-center text-center flex-shrink-0">
+                                <button
+                                  type="button"
+                                  aria-label={`Remover uma unidade de ${product.nome}`}
+                                  disabled={draftQuantity === 0}
+                                  onClick={() => removeDraftItem(product.id)}
+                                  className="h-9 w-9 rounded-lg border border-zinc-200 bg-white flex items-center justify-center disabled:opacity-40"
+                                >
+                                  <Minus size={16} />
+                                </button>
+                                <span className="font-black text-zinc-900 tabular-nums">{draftQuantity}</span>
+                                <button
+                                  type="button"
+                                  aria-label={`Adicionar uma unidade de ${product.nome}`}
+                                  onClick={() => handleAddItem(product)}
+                                  className="h-9 w-9 rounded-lg bg-orange-100 text-orange-600 flex items-center justify-center active:scale-95"
+                                >
+                                  <Plus size={18} />
+                                </button>
+                              </div>
                             </div>
-                            <div className="bg-orange-100 p-2 rounded-lg shadow-sm flex-shrink-0">
-                              <Plus size={18} className="text-orange-600" />
-                            </div>
-                          </button>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   ))
                 )}
+              </div>
+
+              <div className="border-t border-zinc-100 bg-white p-3 md:p-4 flex gap-3 items-center">
+                <div className="flex-1 min-w-0">
+                  <p className="text-xs text-zinc-500 font-bold uppercase tracking-widest">Pré-lançamento</p>
+                  <p className="font-black text-zinc-900">
+                    {Object.values(draftQuantities).reduce((sum, quantity) => sum + quantity, 0)} itens ·{' '}
+                    {formatCurrency(Object.entries(draftQuantities).reduce((sum, [productId, quantity]) => {
+                      const product = products.find(item => item.id === productId);
+                      return sum + (product?.preco || 0) * quantity;
+                    }, 0))}
+                  </p>
+                </div>
+                <Button
+                  className="flex-shrink-0"
+                  disabled={Object.values(draftQuantities).reduce((sum, quantity) => sum + quantity, 0) === 0 || isConfirmingDraft}
+                  onClick={handleConfirmDraft}
+                >
+                  {isConfirmingDraft ? 'Adicionando...' : 'Adicionar à comanda'}
+                </Button>
               </div>
             </div>
           </div>
@@ -760,12 +933,15 @@ export default function ComandaAtiva() {
                   <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest">Valor (R$)</label>
                   <input
                     type="number"
+                    min="0"
+                    max={(comanda?.comanda_itens || []).reduce((sum: number, item: any) => sum + Number(item.subtotal || 0), 0)}
                     value={discountValue}
                     onChange={(e) => setDiscountValue(e.target.value)}
                     className="w-full bg-zinc-50 border border-zinc-200 h-12 px-4 rounded-xl outline-none focus:ring-2 focus:ring-orange-500"
                     placeholder="0,00"
                   />
                 </div>
+                {errorMessage && <p className="text-sm font-medium text-red-600">{errorMessage}</p>}
                 <div className="flex flex-col gap-2">
                   <Button onClick={handleApplyDiscount}>Aplicar</Button>
                   <Button variant="ghost" onClick={() => setIsApplyingDiscount(false)}>Cancelar</Button>
@@ -784,8 +960,7 @@ export default function ComandaAtiva() {
                   type="button"
                   onClick={() => {
                     setIsClosing(false);
-                    setSelectedPaymentMethod(null);
-                    setAmountReceived('');
+                    setPaymentEntries([]);
                   }}
                   className="absolute right-0 top-0 p-3 rounded-full text-zinc-500 hover:bg-zinc-100"
                 >
@@ -799,65 +974,92 @@ export default function ComandaAtiva() {
                 <p className="text-xs md:text-sm text-zinc-500 font-medium mt-2">Total: <span className="text-orange-600 font-black text-lg md:text-2xl">{formatCurrency(comanda.total)}</span></p>
               </div>
 
-              <div className="grid grid-cols-1 gap-3">
-                <button 
-                  onClick={() => setSelectedPaymentMethod('Dinheiro')}
-                  className="flex items-center gap-3 p-4 bg-zinc-50 rounded-2xl border border-zinc-100 hover:border-orange-500 active:scale-95 transition-all"
-                >
-                  <div className="bg-emerald-100 p-2 rounded-lg text-emerald-600 flex-shrink-0"><Banknote size={20} /></div>
-                  <span className="font-bold text-zinc-900 flex-1">Dinheiro</span>
-                </button>
-                <button 
-                  onClick={() => handleCloseComanda('Pix')}
-                  className="flex items-center gap-3 p-4 bg-zinc-50 rounded-2xl border border-zinc-100 hover:border-orange-500 active:scale-95 transition-all"
-                >
-                  <div className="bg-blue-100 p-2 rounded-lg text-blue-600 flex-shrink-0"><QrCode size={20} /></div>
-                  <span className="font-bold text-zinc-900 flex-1">Pix</span>
-                </button>
-                <button 
-                  onClick={() => handleCloseComanda('Cartão')}
-                  className="flex items-center gap-3 p-4 bg-zinc-50 rounded-2xl border border-zinc-100 hover:border-orange-500 active:scale-95 transition-all"
-                >
-                  <div className="bg-purple-100 p-2 rounded-lg text-purple-600 flex-shrink-0"><CreditCard size={20} /></div>
-                  <span className="font-bold text-zinc-900 flex-1">Cartão</span>
-                </button>
-              </div>
+              <div className="space-y-4">
+                <div className="grid grid-cols-3 gap-2">
+                  <button type="button" onClick={() => updatePaymentTarget('total')} className={`rounded-xl border p-3 text-left ${paymentTarget === 'total' ? 'border-orange-500 bg-orange-50' : 'border-zinc-200'}`}>
+                    <span className="block text-xs text-zinc-500">Total</span>
+                    <span className="font-bold text-zinc-900">{formatCurrency(billTotal)}</span>
+                  </button>
+                  <button type="button" onClick={() => updatePaymentTarget('service')} className={`rounded-xl border p-3 text-left ${paymentTarget === 'service' ? 'border-orange-500 bg-orange-50' : 'border-zinc-200'}`}>
+                    <span className="block text-xs text-zinc-500">Com 10%</span>
+                    <span className="font-bold text-zinc-900">{formatCurrency(totalWith10Percent)}</span>
+                  </button>
+                  <button type="button" onClick={() => updatePaymentTarget('custom')} className={`rounded-xl border p-3 text-left ${paymentTarget === 'custom' ? 'border-orange-500 bg-orange-50' : 'border-zinc-200'}`}>
+                    <span className="block text-xs text-zinc-500">Outro valor</span>
+                    <span className="font-bold text-zinc-900">Digitar</span>
+                  </button>
+                </div>
 
-              {selectedPaymentMethod && (
-                <div className="mt-4 space-y-4 p-4 bg-zinc-50 rounded-3xl border border-zinc-100">
+                {paymentTarget === 'custom' && (
                   <div className="space-y-2">
-                    <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest">Valor pago</label>
+                    <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest">Valor desejado (mínimo {formatCurrency(billTotal)})</label>
                     <input
                       type="number"
-                      min="0"
+                      min={billTotal}
                       step="0.01"
-                      value={amountReceived}
-                      onChange={(e) => setAmountReceived(e.target.value)}
+                      value={customPaymentTarget}
+                      onChange={(event) => updateCustomPaymentTarget(event.target.value)}
                       className="w-full bg-white border border-zinc-200 h-12 px-4 rounded-xl outline-none focus:ring-2 focus:ring-orange-500"
                       placeholder="R$ 0,00"
                     />
                   </div>
-                  <div className="flex justify-between text-sm font-bold text-zinc-700">
-                    <span>Total</span>
-                    <span>{formatCurrency(comanda.total)}</span>
+                )}
+
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="font-bold text-zinc-900">Formas de pagamento</h3>
+                    <Button variant="outline" size="sm" onClick={() => setPaymentEntries(current => [...current, { forma_pagamento: 'Pix', valor: '' }])}>
+                      <Plus size={16} className="mr-1" /> Adicionar
+                    </Button>
                   </div>
-                  <div className="flex justify-between text-sm font-bold text-zinc-700">
-                    <span>Total com 10%</span>
-                    <span>{formatCurrency(totalWith10Percent)}</span>
-                  </div>
-                  <div className="flex justify-between text-sm font-bold text-zinc-700">
-                    <span>Pagamento</span>
-                    <span>{paymentStatus}</span>
-                  </div>
-                  <div className="flex justify-between text-sm font-bold text-green-700">
-                    <span>Troco</span>
-                    <span>{formatCurrency(changeAmount)}</span>
-                  </div>
-                  <Button disabled={!canConfirmPayment} onClick={handleConfirmPayment}>
-                    Confirmar pagamento
-                  </Button>
+                  {paymentEntries.map((entry, index) => (
+                    <div key={index} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-2 items-center">
+                      <select
+                        value={entry.forma_pagamento}
+                        onChange={(event) => setPaymentEntries(current => current.map((payment, paymentIndex) => paymentIndex === index ? { ...payment, forma_pagamento: event.target.value as PaymentMethod } : payment))}
+                        className="h-11 min-w-0 rounded-xl border border-zinc-200 bg-white px-3 text-sm"
+                      >
+                        <option value="Dinheiro">Dinheiro</option>
+                        <option value="Pix">Pix</option>
+                        <option value="Cartão">Cartão</option>
+                      </select>
+                      <input
+                        type="number"
+                        min="0.01"
+                        step="0.01"
+                        value={entry.valor}
+                        onChange={(event) => setPaymentEntries(current => current.map((payment, paymentIndex) => paymentIndex === index ? { ...payment, valor: event.target.value } : payment))}
+                        className="h-11 min-w-0 rounded-xl border border-zinc-200 bg-white px-3 text-sm"
+                        placeholder="Valor R$"
+                      />
+                      {paymentEntries.length > 1 && (
+                        <button type="button" aria-label="Remover forma de pagamento" onClick={() => setPaymentEntries(current => current.filter((_, paymentIndex) => paymentIndex !== index))} className="p-2 text-zinc-500 hover:text-red-600">
+                          <Trash2 size={18} />
+                        </button>
+                      )}
+                    </div>
+                  ))}
                 </div>
-              )}
+
+                <div className="space-y-2 border-t border-zinc-200 pt-3 text-sm">
+                  <div className="flex justify-between font-bold text-zinc-700">
+                    <span>Pago</span>
+                    <span>{formatCurrency(amountPaid)}</span>
+                  </div>
+                  <div className="flex justify-between font-bold text-orange-700">
+                    <span>Falta pagar</span>
+                    <span>{formatCurrency(remainingAmount)}</span>
+                  </div>
+                  <div className="flex justify-between text-zinc-600">
+                    <span>Taxa de serviço estimada</span>
+                    <span>{formatCurrency(serviceFeeAmount)}</span>
+                  </div>
+                </div>
+                {errorMessage && <p className="text-sm font-medium text-red-600">{errorMessage}</p>}
+                <Button className="w-full" disabled={!canConfirmPayment} onClick={handleConfirmPayment}>
+                  Confirmar pagamento
+                </Button>
+              </div>
             </div>
           </div>
         )}

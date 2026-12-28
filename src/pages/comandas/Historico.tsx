@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Layout } from '../../components/Layout';
 import { supabase } from '../../services/supabaseClient';
 import { formatCurrency } from '../../utils/formatCurrency';
-import { Search, Calendar, Filter, User as UserIcon, CreditCard, Eye, X } from 'lucide-react';
+import { Search, Calendar, Filter, User as UserIcon, CreditCard, Eye, X, Printer } from 'lucide-react';
 
 export default function Historico() {
   const [comandas, setComandas] = useState<any[]>([]);
@@ -70,6 +70,102 @@ export default function Historico() {
     fetchHistorico();
   }, [filters]);
 
+  const getPagamentos = (comanda: any) => comanda.pagamentos || [];
+
+  const getValorPago = (comanda: any) => getPagamentos(comanda)
+    .reduce((sum: number, pagamento: any) => sum + Number(pagamento.valor || 0), 0);
+
+  const getTaxaServico = (comanda: any) => {
+    const taxaRegistrada = Number(comanda.taxa_servico || 0);
+    if (taxaRegistrada > 0) return taxaRegistrada;
+
+    const pagamentos = getPagamentos(comanda);
+    const excedente = Math.max(0, getValorPago(comanda) - Number(comanda.total || 0));
+    if (excedente <= 0) return 0;
+
+    const possuiCartao = pagamentos.some((pagamento: any) =>
+      String(pagamento.forma_pagamento || '').toLowerCase().includes('cart')
+    );
+    return Math.round(excedente * (possuiCartao ? 0.95 : 1) * 100) / 100;
+  };
+
+  const getFormasPagamento = (comanda: any) => {
+    const agrupadas = getPagamentos(comanda).reduce((map: Record<string, number>, pagamento: any) => {
+      const forma = pagamento.forma_pagamento || 'Não informado';
+      map[forma] = (map[forma] || 0) + Number(pagamento.valor || 0);
+      return map;
+    }, {} as Record<string, number>);
+
+    return Object.entries(agrupadas).map(([forma, valor]) => ({ forma, valor: Number(valor) }));
+  };
+
+  const handlePrintComanda = () => {
+    if (!selectedComanda) return;
+
+    const subtotal = selectedComanda.desconto > 0
+      ? Number(selectedComanda.total || 0) + Number(selectedComanda.desconto || 0)
+      : comandaItems.reduce((sum: number, item: any) => sum + Number(item.subtotal || 0), 0);
+    const valorPago = getValorPago(selectedComanda);
+    const taxaServico = getTaxaServico(selectedComanda);
+    const formas = getFormasPagamento(selectedComanda);
+
+    const itensHtml = comandaItems.map((item: any) => `
+      <div class="flex">
+        <span>${item.quantidade}x ${item.produtos?.nome || 'Produto'}</span>
+        <span>${formatCurrency(item.subtotal)}</span>
+      </div>
+    `).join('');
+
+    const pagamentosHtml = formas.map(pagamento => `
+      <div class="flex"><span>${pagamento.forma}</span><span>${formatCurrency(pagamento.valor)}</span></div>
+    `).join('');
+
+    const printWindow = window.open('', '', 'width=800,height=600');
+    if (!printWindow) return;
+
+    printWindow.document.write(`
+      <html>
+        <head>
+          <title>Comanda ${selectedComanda.numero_comanda}</title>
+          <style>
+            body { font-family: 'Courier New', monospace; width: 48mm; margin: 0; padding: 2mm; font-size: 8.5pt; line-height: 1.25; }
+            .text-center { text-align: center; }
+            .flex { display: flex; justify-content: space-between; gap: 4px; }
+            .border-b { border-bottom: 1px dashed #000; }
+            .border-t { border-top: 1px dashed #000; }
+            .pb { padding-bottom: 4px; }
+            .mb { margin-bottom: 4px; }
+            .mt { margin-top: 8px; }
+            .font-bold { font-weight: bold; }
+            p, div { margin: 0 0 2px 0; }
+          </style>
+        </head>
+        <body>
+          <div class="text-center border-b pb mb">
+            <strong>CANTO DO PICUÍ</strong>
+            <div>Comanda Nº ${selectedComanda.numero_comanda}</div>
+            <div>Garçom: ${selectedComanda.usuario?.nome || 'Sistema'}</div>
+          </div>
+          <strong>ITENS</strong>
+          ${itensHtml}
+          <div class="border-t mt mb"></div>
+          <div class="flex"><span>SUBTOTAL</span><span>${formatCurrency(subtotal)}</span></div>
+          ${Number(selectedComanda.desconto || 0) > 0 ? `<div class="flex"><span>DESCONTO</span><span>-${formatCurrency(selectedComanda.desconto)}</span></div>` : ''}
+          <div class="flex font-bold"><span>TOTAL DA CONTA</span><span>${formatCurrency(selectedComanda.total)}</span></div>
+          ${pagamentosHtml}
+          <div class="flex font-bold"><span>VALOR TOTAL PAGO</span><span>${formatCurrency(valorPago)}</span></div>
+          ${taxaServico > 0 ? `<div class="flex"><span>TAXA DE SERVIÇO</span><span>${formatCurrency(taxaServico)}</span></div>` : ''}
+          <div class="text-center mb" style="margin-top:8px">
+            <div>Data: ${selectedComanda.data_fechamento ? new Date(selectedComanda.data_fechamento).toLocaleString('pt-BR') : '-'}</div>
+            <div>Obrigado pela preferência!</div>
+          </div>
+          <script>window.onload = () => { window.print(); window.close(); };</script>
+        </body>
+      </html>
+    `);
+    printWindow.document.close();
+  };
+
   const openComandaDetails = async (comanda: any) => {
     try {
       const { data, error } = await supabase
@@ -96,12 +192,23 @@ export default function Historico() {
             <div className="bg-white rounded-[32px] p-8 w-full max-w-2xl shadow-2xl max-h-[90vh] overflow-y-auto">
               <div className="flex justify-between items-center mb-6">
                 <h2 className="text-2xl font-black text-zinc-900">Comanda #{selectedComanda.numero_comanda}</h2>
-                <button 
-                  onClick={() => setModalOpen(false)}
-                  className="text-zinc-400 hover:text-zinc-600 transition-colors"
-                >
-                  <X size={24} />
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handlePrintComanda}
+                    disabled={selectedComanda.status !== 'fechada'}
+                    className="p-2 text-zinc-600 hover:text-orange-600 hover:bg-orange-50 rounded-lg transition-colors disabled:opacity-40"
+                    title="Imprimir comanda"
+                  >
+                    <Printer size={22} />
+                  </button>
+                  <button 
+                    onClick={() => setModalOpen(false)}
+                    className="text-zinc-400 hover:text-zinc-600 transition-colors"
+                  >
+                    <X size={24} />
+                  </button>
+                </div>
               </div>
 
               {/* Informações Gerais */}
@@ -171,10 +278,25 @@ export default function Historico() {
                   <span className="font-bold text-zinc-900">Total</span>
                   <span className="font-black text-orange-600">{formatCurrency(selectedComanda.total)}</span>
                 </div>
-                {selectedComanda.pagamentos && selectedComanda.pagamentos.length > 0 && (
-                  <div className="pt-4 border-t border-zinc-200">
-                    <p className="text-xs font-bold text-zinc-400 uppercase tracking-widest mb-2">Forma de Pagamento</p>
-                    <p className="text-sm font-semibold text-zinc-900">{selectedComanda.pagamentos[0].forma_pagamento}</p>
+                {getFormasPagamento(selectedComanda).length > 0 && (
+                  <div className="pt-4 border-t border-zinc-200 space-y-2">
+                    <p className="text-xs font-bold text-zinc-400 uppercase tracking-widest">Formas de pagamento</p>
+                    {getFormasPagamento(selectedComanda).map(pagamento => (
+                      <div key={pagamento.forma} className="flex justify-between text-sm">
+                        <span className="font-semibold text-zinc-700">{pagamento.forma}</span>
+                        <span className="font-black text-zinc-900">{formatCurrency(pagamento.valor)}</span>
+                      </div>
+                    ))}
+                    <div className="flex justify-between text-sm pt-2 border-t border-zinc-100">
+                      <span className="font-bold text-zinc-700">Valor total pago</span>
+                      <span className="font-black text-emerald-700">{formatCurrency(getValorPago(selectedComanda))}</span>
+                    </div>
+                    {getTaxaServico(selectedComanda) > 0 && (
+                      <div className="flex justify-between text-sm">
+                        <span className="font-bold text-zinc-700">Valor pago de taxa</span>
+                        <span className="font-black text-amber-700">{formatCurrency(getTaxaServico(selectedComanda))}</span>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -260,7 +382,7 @@ export default function Historico() {
                     </td>
                     <td className="px-6 py-4">
                       <span className="text-xs font-bold bg-zinc-100 px-2 py-1 rounded-lg">
-                        {c.pagamentos?.[0]?.forma_pagamento || '-'}
+                        {getFormasPagamento(c).map(pagamento => pagamento.forma).join(' + ') || '-'}
                       </span>
                     </td>
                     <td className="px-6 py-4 text-right font-bold text-orange-600">
