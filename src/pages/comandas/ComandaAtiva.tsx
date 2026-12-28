@@ -373,7 +373,6 @@ export default function ComandaAtiva() {
       if (profile?.role === 'admin') {
         await comandaService.closeComanda(id, pagamentos);
       } else {
-        playNotificationSound();
         await comandaService.requestCloseComanda(id, pagamentos, user.id);
         setComanda((current: any) => ({ ...current, status: 'pendente_aprovacao' }));
       }
